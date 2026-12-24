@@ -1,0 +1,1433 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+TF2 中文 Wiki 道具查价工具 (tf2_price.py)
+========================================
+功能特点：
+  1. 零第三方依赖（纯 Python 3 标准库），支持 Windows / macOS / Linux / Android Termux。
+  2. 输入 TF2 中文官方维基（zh-hans）道具名，自动通过内置高频词典 + 本地缓存 +
+     TF2 Wiki MediaWiki API (redirects / zh-hans / Template:Dictionary/items) 解析英文原名。
+  3. 自动识别品质前缀（独特/奇异/稀有/复古/纯正/幽灵/收藏家等）、澳元素、连杀等级、
+     节日化、不可合成及常见稀有特效。
+  4. 多数据源比价与折算（钥匙 + ref 双轨 + 买卖差价 / 跨平台价差）：
+     - PriceDB.io 公开只读 API（免 Key，聚合 Backpack.tf 等社区行情）
+     - Backpack.tf 官方 API（可选，填入个人 API Key 到本地 tf2_price_config.json）
+       支持 IGetCurrencies/v1、IGetPriceHistory/v1 以及 IGetPrices/v4 缓存全表
+     - STN.Trading API（可选，填入个人 API Key 及按 public-api 文档核对的端点路径）
+  5. 支持单条交互查询、批量粘贴查价、--file 读取清单、--csv 导出（Excel 友好 UTF-8 BOM）。
+
+使用方式：
+  python tf2_price.py                         # 启动交互式菜单
+  python tf2_price.py "奇异 澳元素火箭发射器"   # 单条快捷查询
+  python tf2_price.py --file items.txt        # 批量查询（每行一个道具）
+  python tf2_price.py --file items.txt --csv prices.csv
+  python tf2_price.py --sync-bp               # 同步 Backpack.tf 全量建议价缓存（需 Key）
+  python tf2_price.py --config                # 交互式配置 API Key / 汇率 / STN 端点
+  python tf2_price.py --json "服役之旅门票"     # 以 JSON 格式输出查询结果
+
+安全提示：
+  所有 API Key 仅保存在本机当前目录的 tf2_price_config.json 中，请勿上传至公开 GitHub 仓库！
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+# 兼容 Windows 控制台 UTF-8 输出
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if hasattr(sys.stderr, "reconfigure"):
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+# ==============================================================================
+# 常量与路径配置
+# ==============================================================================
+APP_DIR = Path(__file__).resolve().parent
+CONFIG_FILE = APP_DIR / "tf2_price_config.json"
+WIKI_CACHE_FILE = APP_DIR / "tf2_wiki_cache.json"
+BP_PRICES_CACHE_FILE = APP_DIR / "bptf_prices_cache.json"
+
+USER_AGENT = "TF2PriceChecker/1.0 (local CLI; wiki+pricedb+bptf+stn)"
+HTTP_TIMEOUT = 15
+
+WIKI_API_URL = "https://wiki.teamfortress.com/w/api.php"
+PRICEDB_BASE_URL = "https://pricedb.io/api"
+BPTF_BASE_URL = "https://backpack.tf/api"
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "default_key_ref": 83.88,
+    "bp_cache_ttl_hours": 6,
+    "bptf_api_key": "",
+    "bptf_user_token": "",
+    "stn_api_base": "https://api.stntrading.eu",
+    "stn_api_key": "",
+    # STN.Trading 具体物品查价端点请按 https://github.com/STNTrading/public-api 文档填写
+    # 留空则仅输出跳转参考链接，不发起未确认路径的请求
+    "stn_item_endpoint": "",
+    "stn_item_param": "full_name",
+    "use_pricedb": True,
+}
+
+# TF2 品质映射（英文名 -> ID）
+QUALITY_IDS: Dict[str, int] = {
+    "Normal": 0,
+    "Genuine": 1,
+    "Vintage": 3,
+    "Unusual": 5,
+    "Unique": 6,
+    "Community": 7,
+    "Valve": 8,
+    "Self-Made": 9,
+    "Strange": 11,
+    "Haunted": 13,
+    "Collector's": 14,
+    "Decorated Weapon": 15,
+}
+
+# 中文/英文品质前缀映射（按最长优先匹配）
+QUALITY_PREFIXES: List[Tuple[str, str]] = [
+    ("装饰武器", "Decorated Weapon"),
+    ("Decorated Weapon", "Decorated Weapon"),
+    ("自我打造", "Self-Made"),
+    ("Self-Made", "Self-Made"),
+    ("收藏家", "Collector's"),
+    ("Collector's", "Collector's"),
+    ("社区", "Community"),
+    ("Community", "Community"),
+    ("独特", "Unique"),
+    ("Unique", "Unique"),
+    ("奇异", "Strange"),
+    ("Strange", "Strange"),
+    ("复古", "Vintage"),
+    ("Vintage", "Vintage"),
+    ("纯正", "Genuine"),
+    ("Genuine", "Genuine"),
+    ("稀有", "Unusual"),
+    ("Unusual", "Unusual"),
+    ("幽灵", "Haunted"),
+    ("闹鬼", "Haunted"),
+    ("Haunted", "Haunted"),
+    ("普通", "Normal"),
+    ("Normal", "Normal"),
+]
+
+# 连杀前缀映射（严格对应 TF2 中文 Wiki：连杀 / 专业连杀 / 职业连杀）
+KILLSTREAK_PREFIXES: List[Tuple[str, int, str]] = [
+    ("Professional Killstreak", 3, "Professional Killstreak"),
+    ("Specialized Killstreak", 2, "Specialized Killstreak"),
+    ("Killstreak", 1, "Killstreak"),
+    ("职业连杀", 3, "Professional Killstreak"),
+    ("至尊连杀", 3, "Professional Killstreak"),
+    ("大师连杀", 3, "Professional Killstreak"),
+    ("专业连杀", 2, "Specialized Killstreak"),
+    ("普通连杀", 1, "Killstreak"),
+    ("基础连杀", 1, "Killstreak"),
+    ("连杀", 1, "Killstreak"),
+]
+
+# 常见稀有特效（中文名 -> (英文标准名, effect_id)）
+UNUSUAL_EFFECTS: Dict[str, Tuple[str, int]] = {
+    "绿色彩纸": ("Green Confetti", 6),
+    "紫色彩纸": ("Purple Confetti", 7),
+    "闹鬼幽灵": ("Haunted Ghosts", 8),
+    "绿色能量": ("Green Energy", 9),
+    "紫色能量": ("Purple Energy", 10),
+    "萦绕TF标志": ("Circling TF Logo", 11),
+    "苍蝇环绕": ("Massed Flies", 12),
+    "烈焰燃烧": ("Burning Flames", 13),
+    "炙热火焰": ("Scorching Flames", 14),
+    "灼热等离子": ("Searing Plasma", 15),
+    "生动等离子": ("Vivid Plasma", 16),
+    "太阳光线": ("Sunbeams", 17),
+    "和平标志": ("Circling Peace Sign", 18),
+    "环绕爱心": ("Circling Heart", 19),
+    "暴风雨": ("Stormy Storm", 29),
+    "暴风雪": ("Blizzardy Storm", 30),
+    "螺母与螺栓": ("Nuts n' Bolts", 31),
+    "环绕行星": ("Orbiting Planets", 32),
+    "环绕火焰": ("Orbiting Fire", 33),
+    "泡泡": ("Bubbling", 34),
+    "冒烟": ("Smoking", 35),
+    "蒸汽": ("Steaming", 36),
+    "王牌": ("Aces High", 59),
+    "亡故总统": ("Dead Presidents", 60),
+    "迈阿密之夜": ("Miami Nights", 61),
+    "迪斯科": ("Disco Beat Down", 62),
+    "云九": ("Cloud 9", 58),
+    "云朵9": ("Cloud 9", 58),
+    "冻伤": ("Frostbite", 87),
+    "星云": ("Nebula", 99),
+    "绿色黑洞": ("Green Black Hole", 71),
+    "时间扭曲": ("Time Warp", 70),
+    "燃魂": ("Smoldering Spirits", 134),
+}
+
+# 内置高频 TF2 中文官方维基（zh-hans）→ 英文原名映射表（兜底 + 加速）
+BUILTIN_ZH_TO_EN: Dict[str, str] = {
+    # 货币 / 票券 / 工具
+    "曼恩公司补给箱钥匙": "Mann Co. Supply Crate Key",
+    "钥匙": "Mann Co. Supply Crate Key",
+    "补给箱钥匙": "Mann Co. Supply Crate Key",
+    "精炼金属": "Refined Metal",
+    "再生金属": "Reclaimed Metal",
+    "废金属": "Scrap Metal",
+    "服役之旅门票": "Tour of Duty Ticket",
+    "门票": "Tour of Duty Ticket",
+    "小队剩余代金券": "Squad Surplus Voucher",
+    "标签": "Name Tag",
+    "名称标签": "Name Tag",
+    "描述标签": "Description Tag",
+    "奇异计数器": "Strange Part",
+    "曼恩公司油漆罐": "Paint Can",
+    # MvM 澳元素 19 把武器 & 黄金平底锅
+    "黄金平底锅": "Golden Frying Pan",
+    "金锅": "Golden Frying Pan",
+    "平底锅": "Frying Pan",
+    "霰弹枪": "Scattergun",
+    "散弹枪": "Scattergun",
+    "自然之力": "Force-A-Nature",
+    "火箭发射器": "Rocket Launcher",
+    "黑匣子": "Black Box",
+    "火焰喷射器": "Flame Thrower",
+    "火斧": "Axtinguisher",
+    "榴弹发射器": "Grenade Launcher",
+    "黏弹发射器": "Stickybomb Launcher",
+    "苏格兰斩首剑": "Eyelander",
+    "转轮机枪": "Minigun",
+    "托米斯拉夫": "Tomislav",
+    "边疆正义": "Frontier Justice",
+    "扳手": "Wrench",
+    "蓝图枪": "Blutsauger",
+    "医疗枪": "Medi Gun",
+    "狙击步枪": "Sniper Rifle",
+    "冲锋枪": "SMG",
+    "大使": "Ambassador",
+    "军刀": "Knife",
+    # 经典常见饰品 / 全兵种地板特效帽
+    "精灵的敬意": "Elf Esteem",
+    "市集饰球": "Bazaar Bauble",
+    "人体炮弹": "The Human Cannonball",
+    "热狗帽": "The Hot Dogger",
+    "高耸的帽子柱": "Towering Pillar of Hats",
+    "贝都因头巾": "Bedouin Bandana",
+    "沙丘头巾": "Bedouin Bandana",
+    "骨寒者": "Bone Chiller",
+    "步枪手的盛装": "Rifleman's Regalia",
+    "团队队长": "Team Captain",
+    "比尔的帽子": "Bill's Hat",
+    "耳机": "Earbuds",
+    "最大人头帽": "Max's Severed Head",
+    "凶猛的头骨": "Spine-Chilling Skull",
+    "吉布斯帽子": "Ghostly Gibus",
+    # 常用 MvM 零件
+    "历经战火的机器人大脑": "Battle-Worn Robot KB-808",
+    "历经战火的机器人引擎": "Battle-Worn Robot Taunt Processor",
+    "历经战火的机器人金钱处理器": "Battle-Worn Robot Money Furnace",
+    "强化型机器人瞄准芯片": "Reinforced Robot Bomb Stabilizer",
+    "强化型机器人情绪处理器": "Reinforced Robot Emotion Detector",
+    "强化型机器人幽默感": "Reinforced Robot Humor Suppression Pump",
+    "无瑕型机器人火焰抑制器": "Pristine Robot Brainstorm Bulb",
+    "无瑕型机器人货币冷却器": "Pristine Robot Currency Digester",
+}
+
+# 内置常用 base defindex 速查（免检索直拼 SKU）
+BUILTIN_BASE_DEFINDEX: Dict[str, int] = {
+    "Mann Co. Supply Crate Key": 5021,
+    "Refined Metal": 5002,
+    "Reclaimed Metal": 5001,
+    "Scrap Metal": 5000,
+    "Tour of Duty Ticket": 725,
+    "Squad Surplus Voucher": 5718,
+    "Name Tag": 5020,
+    "Description Tag": 5044,
+    "Golden Frying Pan": 1071,
+    "Frying Pan": 264,
+    "Elf Esteem": 31157,
+    "Bazaar Bauble": 31154,
+}
+
+
+# ==============================================================================
+# 数据结构
+# ==============================================================================
+@dataclass
+class CurrencyValue:
+    """用 keys 和 metal (ref) 表示 TF2 交易价格。"""
+    keys: float = 0.0
+    metal: float = 0.0
+
+    def to_ref(self, key_ref: float) -> float:
+        return self.keys * key_ref + self.metal
+
+    def to_keys(self, key_ref: float) -> float:
+        return self.to_ref(key_ref) / key_ref if key_ref > 0 else 0.0
+
+    def format(self, key_ref: float) -> str:
+        total_ref = self.to_ref(key_ref)
+        if total_ref <= 0:
+            return "—"
+        if key_ref > 0 and abs(self.keys) >= 1 and float(self.keys).is_integer():
+            k_int = int(self.keys)
+            if abs(self.metal) >= 0.005:
+                return f"{k_int} keys + {self.metal:.2f} ref (≈{total_ref / key_ref:.2f}k)"
+            return f"{k_int} keys (≈{total_ref:.2f} ref)"
+        if key_ref > 0 and total_ref >= key_ref:
+            k_int = int(total_ref // key_ref)
+            rem = total_ref - k_int * key_ref
+            if rem >= 0.01:
+                return f"{k_int} keys + {rem:.2f} ref (≈{total_ref / key_ref:.2f}k)"
+            return f"{k_int} keys"
+        return f"{total_ref:.2f} ref"
+
+
+@dataclass
+class SourceQuote:
+    source: str
+    buy: Optional[CurrencyValue] = None
+    sell: Optional[CurrencyValue] = None
+    note: str = ""
+    url: str = ""
+    status: str = "ok"  # ok / no_data / not_configured / error
+
+
+@dataclass
+class ParsedItemQuery:
+    raw_input: str
+    clean_zh_or_en: str
+    quality: str = "Unique"
+    australium: bool = False
+    festivized: bool = False
+    killstreak_tier: int = 0  # 0/1/2/3
+    craftable: bool = True
+    tradable: bool = True
+    effect_name: Optional[str] = None
+    effect_id: Optional[int] = None
+    english_base_name: str = ""
+    wiki_candidates: List[str] = field(default_factory=list)
+    resolve_source: str = ""
+
+    def full_market_name(self) -> str:
+        """组合市场完整名称，如 Strange Specialized Killstreak Australium Rocket Launcher。"""
+        parts: List[str] = []
+        if self.quality not in ("Unique", "Normal"):
+            parts.append(self.quality)
+        if not self.craftable:
+            parts.append("Non-Craftable")
+        if self.festivized:
+            parts.append("Festivized")
+        if self.killstreak_tier == 1:
+            parts.append("Killstreak")
+        elif self.killstreak_tier == 2:
+            parts.append("Specialized Killstreak")
+        elif self.killstreak_tier == 3:
+            parts.append("Professional Killstreak")
+        if self.australium:
+            parts.append("Australium")
+        parts.append(self.english_base_name)
+        return " ".join(p for p in parts if p).strip()
+
+    def bptf_lookup_name(self) -> str:
+        """Backpack.tf stats URL / API 所用的 item 字段（不含品质前缀，但含连杀与澳元素）。"""
+        parts: List[str] = []
+        if self.festivized:
+            parts.append("Festivized")
+        if self.killstreak_tier == 1:
+            parts.append("Killstreak")
+        elif self.killstreak_tier == 2:
+            parts.append("Specialized Killstreak")
+        elif self.killstreak_tier == 3:
+            parts.append("Professional Killstreak")
+        if self.australium:
+            parts.append("Australium")
+        parts.append(self.english_base_name)
+        return " ".join(p for p in parts if p).strip()
+
+    def build_sku(self, defindex: int) -> str:
+        """构造标准 TF2 SKU（如 5021;6、205;11;australium;kt-2）。"""
+        q_id = QUALITY_IDS.get(self.quality, 6)
+        tokens = [str(defindex), str(q_id)]
+        if self.effect_id is not None and self.quality == "Unusual":
+            tokens.append(f"u{self.effect_id}")
+        if self.australium:
+            tokens.append("australium")
+        if not self.craftable:
+            tokens.append("uncraftable")
+        if self.killstreak_tier in (1, 2, 3):
+            tokens.append(f"kt-{self.killstreak_tier}")
+        if self.festivized:
+            tokens.append("festive")
+        return ";".join(tokens)
+
+
+# ==============================================================================
+# 工具函数：配置 / 缓存 / HTTP
+# ==============================================================================
+def load_json_file(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json_file(path: Path, data: Any) -> None:
+    try:
+        with path.open("w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        print(f"[警告] 写入文件失败 ({path.name}): {exc}", file=sys.stderr)
+
+
+def load_config() -> Dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    loaded = load_json_file(CONFIG_FILE, {})
+    if isinstance(loaded, dict):
+        cfg.update(loaded)
+    return cfg
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    save_json_file(CONFIG_FILE, cfg)
+
+
+def http_get_json(
+    url: str,
+    params: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = HTTP_TIMEOUT,
+) -> Any:
+    if params:
+        query_str = urllib.parse.urlencode(
+            {k: v for k, v in params.items() if v is not None and v != ""}
+        )
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}{query_str}"
+
+    req_headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+    }
+    if headers:
+        req_headers.update(headers)
+
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+        encoding = (resp.headers.get("Content-Encoding") or "").lower()
+        if "gzip" in encoding:
+            raw = gzip.decompress(raw)
+        charset = resp.headers.get_content_charset() or "utf-8"
+        text = raw.decode(charset, errors="replace")
+        return json.loads(text)
+
+
+def is_ascii_text(text: str) -> bool:
+    return all(ord(ch) < 128 for ch in text)
+
+
+def mask_secret(val: str) -> str:
+    if not val:
+        return "(未设置)"
+    if len(val) <= 6:
+        return "*" * len(val)
+    return val[:3] + "..." + val[-3:]
+
+
+# ==============================================================================
+# 输入修饰词解析器（中文/英文前缀 -> 结构化属性）
+# ==============================================================================
+def parse_query_modifiers(raw_input: str) -> ParsedItemQuery:
+    text = re.sub(r"\s+", " ", raw_input.strip())
+    parsed = ParsedItemQuery(raw_input=raw_input, clean_zh_or_en=text)
+    remaining = text
+
+    # 1) 检查不可合成
+    for token in ("不可合成", "Non-Craftable", "Uncraftable"):
+        if re.search(re.escape(token), remaining, flags=re.IGNORECASE):
+            parsed.craftable = False
+            remaining = re.sub(re.escape(token), " ", remaining, flags=re.IGNORECASE).strip()
+
+    # 2) 循环剥离品质 / 特效 / 节日化 / 连杀 / 澳元素（支持任意前后顺序！）
+    for _ in range(6):
+        changed = False
+        remaining = re.sub(r"\s+", " ", remaining).strip()
+
+        # 品质
+        for prefix, quality in sorted(QUALITY_PREFIXES, key=lambda x: -len(x[0])):
+            if is_ascii_text(prefix):
+                pat = r"^" + re.escape(prefix) + r"(?:\s+|$)"
+            else:
+                pat = r"^" + re.escape(prefix) + r"(?:\s*)"
+            if re.match(pat, remaining, flags=re.IGNORECASE):
+                if parsed.quality == "Unique" or quality != "Unique":
+                    parsed.quality = quality
+                remaining = re.sub(pat, "", remaining, count=1, flags=re.IGNORECASE).strip()
+                changed = True
+                break
+        if changed:
+            continue
+
+        # 稀有特效编号 uXX
+        m_u = re.match(r"^u(\d+)\s+(.+)$", remaining, flags=re.IGNORECASE)
+        if m_u:
+            parsed.quality = "Unusual"
+            parsed.effect_id = int(m_u.group(1))
+            parsed.effect_name = f"Effect #{parsed.effect_id}"
+            remaining = m_u.group(2).strip()
+            continue
+
+        # 稀有特效名称
+        for zh_eff, (en_eff, eid) in sorted(UNUSUAL_EFFECTS.items(), key=lambda x: -len(x[0])):
+            if remaining.startswith(zh_eff) and len(remaining) > len(zh_eff):
+                parsed.quality = "Unusual"
+                parsed.effect_name = en_eff
+                parsed.effect_id = eid
+                remaining = remaining[len(zh_eff):].strip()
+                changed = True
+                break
+            pat_en = r"^" + re.escape(en_eff) + r"\s+"
+            if re.match(pat_en, remaining, flags=re.IGNORECASE):
+                parsed.quality = "Unusual"
+                parsed.effect_name = en_eff
+                parsed.effect_id = eid
+                remaining = re.sub(pat_en, "", remaining, count=1, flags=re.IGNORECASE).strip()
+                changed = True
+                break
+        if changed:
+            continue
+
+        # 节日化
+        for token in ("节日化", "Festivized"):
+            pat = r"^" + re.escape(token) + (r"\s+" if is_ascii_text(token) else r"\s*")
+            if re.match(pat, remaining, flags=re.IGNORECASE):
+                parsed.festivized = True
+                remaining = re.sub(pat, "", remaining, count=1, flags=re.IGNORECASE).strip()
+                changed = True
+                break
+        if changed:
+            continue
+
+        # 连杀等级（注意：仅当后面还有实际物品名时才作为修饰词剥离，防止误伤"连杀工具包"）
+        for token, tier, _en in sorted(KILLSTREAK_PREFIXES, key=lambda x: -len(x[0])):
+            if is_ascii_text(token):
+                pat = r"^" + re.escape(token) + r"\s+"
+            else:
+                pat = r"^" + re.escape(token) + r"\s*"
+            m = re.match(pat, remaining, flags=re.IGNORECASE)
+            if m:
+                rest = remaining[m.end():].strip()
+                if rest and not rest.startswith("工具包") and not rest.startswith("制造器") and not rest.lower().startswith("kit"):
+                    parsed.killstreak_tier = tier
+                    remaining = rest
+                    changed = True
+                    break
+        if changed:
+            continue
+
+        # 澳元素
+        for token in ("澳元素", "Australium"):
+            pat = r"^" + re.escape(token) + (r"\s+" if is_ascii_text(token) else r"\s*")
+            m = re.match(pat, remaining, flags=re.IGNORECASE)
+            if m and remaining[m.end():].strip():
+                parsed.australium = True
+                if parsed.quality == "Unique":
+                    parsed.quality = "Strange"
+                remaining = remaining[m.end():].strip()
+                changed = True
+                break
+        if not changed:
+            break
+
+    # 黄金平底锅默认奇异
+    remaining = re.sub(r"\s+", " ", remaining).strip(" ·-")
+    if remaining in ("黄金平底锅", "金锅") or remaining.lower() == "golden frying pan":
+        if parsed.quality == "Unique":
+            parsed.quality = "Strange"
+
+    parsed.clean_zh_or_en = remaining or text
+    return parsed
+
+
+# ==============================================================================
+# TF2 Wiki 中文名 → 英文原名解析器
+# ==============================================================================
+class WikiResolver:
+    def __init__(self, cache_file: Path = WIKI_CACHE_FILE):
+        self.cache_file = cache_file
+        self.cache: Dict[str, str] = load_json_file(cache_file, {})
+        if not isinstance(self.cache, dict):
+            self.cache = {}
+
+    def _strip_lang_suffix(self, title: str) -> str:
+        return re.sub(r"/(zh-hans|zh-hant|zh|en)$", "", title, flags=re.IGNORECASE).strip()
+
+    def _remember(self, key: str, value: str) -> None:
+        self.cache[key] = value
+        save_json_file(self.cache_file, self.cache)
+
+    def resolve(
+        self,
+        name: str,
+        interactive_pick: bool = False,
+    ) -> Tuple[str, List[str], str]:
+        """返回 (最佳英文名, 候选列表, 来源说明)。"""
+        clean = name.strip()
+        if not clean:
+            return "", [], "empty"
+
+        # 1) 本身就是纯英文/ASCII，直接透传
+        if is_ascii_text(clean):
+            return clean, [clean], "input_en"
+
+        # 2) 内置高频词典
+        if clean in BUILTIN_ZH_TO_EN:
+            en = BUILTIN_ZH_TO_EN[clean]
+            return en, [en], "builtin_dict"
+
+        # 3) 本地缓存
+        if clean in self.cache:
+            en = self.cache[clean]
+            return en, [en], "local_cache"
+
+        # 4) 调用 TF2 Official Wiki MediaWiki API
+        candidates: List[str] = []
+        try:
+            # 4a) 精确标题 + 重定向（处理 {{R lang|zh-hans}} -> Page/zh-hans）
+            data = http_get_json(
+                WIKI_API_URL,
+                {
+                    "action": "query",
+                    "titles": clean,
+                    "redirects": 1,
+                    "format": "json",
+                },
+            )
+            pages = (data.get("query") or {}).get("pages") or {}
+            for page in pages.values():
+                if "missing" not in page and page.get("title"):
+                    base = self._strip_lang_suffix(page["title"])
+                    if is_ascii_text(base) and base not in candidates:
+                        candidates.append(base)
+
+            # 4b) 主命名空间全文搜索（匹配 /zh-hans 页面与重定向）
+            if not candidates:
+                search_data = http_get_json(
+                    WIKI_API_URL,
+                    {
+                        "action": "query",
+                        "list": "search",
+                        "srsearch": clean,
+                        "srlimit": 10,
+                        "format": "json",
+                    },
+                )
+                results = (search_data.get("query") or {}).get("search") or []
+                zh_hits: List[str] = []
+                other_hits: List[str] = []
+                for item in results:
+                    title = str(item.get("title") or "")
+                    if not title or ":" in title:
+                        continue
+                    base = self._strip_lang_suffix(title)
+                    if not is_ascii_text(base):
+                        continue
+                    if title.lower().endswith("/zh-hans"):
+                        if base not in zh_hits:
+                            zh_hits.append(base)
+                    elif base not in other_hits:
+                        other_hits.append(base)
+                candidates.extend(zh_hits + [x for x in other_hits if x not in zh_hits])
+
+            # 4c) Template:Dictionary/items 命名空间检索（兜底冷门未建重定向道具）
+            if not candidates:
+                tmpl_data = http_get_json(
+                    WIKI_API_URL,
+                    {
+                        "action": "query",
+                        "list": "search",
+                        "srsearch": clean,
+                        "srnamespace": 10,
+                        "srlimit": 10,
+                        "format": "json",
+                    },
+                )
+                for item in (tmpl_data.get("query") or {}).get("search") or []:
+                    title = str(item.get("title") or "")
+                    m = re.match(r"^Template:Dictionary/items/(.+)$", title, flags=re.IGNORECASE)
+                    if m:
+                        guess = m.group(1).strip().title()
+                        if is_ascii_text(guess) and guess not in candidates:
+                            candidates.append(guess)
+        except Exception as exc:
+            return clean, [], f"wiki_error: {exc}"
+
+        if not candidates:
+            return clean, [], "wiki_not_found"
+
+        chosen = candidates[0]
+        if interactive_pick and len(candidates) > 1:
+            print(f"\n  TF2 Wiki 匹配到多个候选（{clean}）：")
+            for idx, cand in enumerate(candidates[:6], 1):
+                print(f"    [{idx}] {cand}")
+            print("    [0] 手动输入英文原名")
+            try:
+                sel = input("  请选择序号 [默认 1]: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                sel = ""
+            if sel == "0":
+                try:
+                    manual = input("  请输入英文原名: ").strip()
+                    if manual:
+                        chosen = manual
+                except (EOFError, KeyboardInterrupt):
+                    pass
+            elif sel.isdigit() and 1 <= int(sel) <= min(len(candidates), 6):
+                chosen = candidates[int(sel) - 1]
+
+        if is_ascii_text(chosen):
+            self._remember(clean, chosen)
+        return chosen, candidates, "wiki_api"
+
+
+# ==============================================================================
+# 价格解析辅助
+# ==============================================================================
+def _parse_currency_obj(obj: Any, key_ref: float) -> Optional[CurrencyValue]:
+    """容错解析各种常见的 {keys, metal} / {value, currency} JSON 结构。"""
+    if obj is None or not isinstance(obj, dict):
+        return None
+    if "keys" in obj or "metal" in obj or "ref" in obj:
+        k = float(obj.get("keys") or 0)
+        m = float(obj.get("metal") if obj.get("metal") is not None else (obj.get("ref") or 0))
+        if k == 0 and m == 0:
+            return None
+        return CurrencyValue(keys=k, metal=m)
+    if "value" in obj and "currency" in obj:
+        val = float(obj.get("value") or 0)
+        val_high = obj.get("value_high")
+        if val_high is not None:
+            val = (val + float(val_high)) / 2.0
+        cur = str(obj.get("currency") or "").lower()
+        if cur == "keys":
+            return CurrencyValue(keys=val, metal=0.0)
+        if cur in ("metal", "ref", "refined"):
+            return CurrencyValue(keys=0.0, metal=val)
+        if cur == "usd":
+            return None
+    if "raw" in obj and isinstance(obj["raw"], (int, float)) and key_ref > 0:
+        raw_ref = float(obj["raw"])
+        if raw_ref > 0:
+            return CurrencyValue(keys=0.0, metal=raw_ref)
+    return None
+
+
+def build_bptf_stats_url(item: ParsedItemQuery) -> str:
+    quality_enc = urllib.parse.quote(item.quality, safe="")
+    name_enc = urllib.parse.quote(item.bptf_lookup_name(), safe="")
+    tradable_s = "Tradable" if item.tradable else "Non-Tradable"
+    craftable_s = "Craftable" if item.craftable else "Non-Craftable"
+    base = f"https://backpack.tf/stats/{quality_enc}/{name_enc}/{tradable_s}/{craftable_s}"
+    if item.quality == "Unusual" and item.effect_id is not None:
+        return f"{base}/{item.effect_id}"
+    return base
+
+
+def build_wiki_url(item: ParsedItemQuery) -> str:
+    slug = urllib.parse.quote(item.english_base_name.replace(" ", "_"), safe="_()")
+    return f"https://wiki.teamfortress.com/wiki/{slug}/zh-hans"
+
+
+def build_stn_search_url(item: ParsedItemQuery) -> str:
+    # 站点参考检索链接（STN 站点直链格式可能随更新调整，可在浏览器内直接核对）
+    q = urllib.parse.quote(item.full_market_name())
+    return f"https://stntrading.eu/tf2?search={q}"
+
+
+# ==============================================================================
+# 数据源客户端：PriceDB.io / Backpack.tf / STN.Trading
+# ==============================================================================
+class TF2PriceClient:
+    def __init__(self, cfg: Dict[str, Any]):
+        self.cfg = cfg
+        self.key_ref: float = float(cfg.get("default_key_ref") or 83.88)
+        self.key_ref_source: str = "config_default"
+        self._bp_prices_mem: Optional[Dict[str, Any]] = None
+
+    def refresh_key_price(self) -> Tuple[float, str]:
+        """自动获取最新钥匙兑换 ref 汇率（BP API -> PriceDB 5021;6 -> 本地默认值）。"""
+        bp_key = (self.cfg.get("bptf_api_key") or "").strip()
+        if bp_key:
+            try:
+                data = http_get_json(
+                    f"{BPTF_BASE_URL}/IGetCurrencies/v1",
+                    {"key": bp_key},
+                )
+                keys_info = ((data.get("response") or {}).get("currencies") or {}).get("keys") or {}
+                price = keys_info.get("price") or {}
+                val = price.get("value")
+                val_high = price.get("value_high")
+                if val is not None:
+                    self.key_ref = (float(val_high) + float(val)) / 2.0 if val_high is not None else float(val)
+                    self.key_ref_source = "backpack.tf (IGetCurrencies/v1)"
+                    return self.key_ref, self.key_ref_source
+            except Exception:
+                pass
+
+        if self.cfg.get("use_pricedb", True):
+            try:
+                data = http_get_json(f"{PRICEDB_BASE_URL}/item/5021;6")
+                buy = _parse_currency_obj(data.get("buy") if isinstance(data, dict) else None, self.key_ref)
+                sell = _parse_currency_obj(data.get("sell") if isinstance(data, dict) else None, self.key_ref)
+                vals = [v.metal for v in (buy, sell) if v and v.metal > 0]
+                if vals:
+                    self.key_ref = sum(vals) / len(vals)
+                    self.key_ref_source = "pricedb.io (5021;6)"
+                    return self.key_ref, self.key_ref_source
+            except Exception:
+                pass
+
+        self.key_ref = float(self.cfg.get("default_key_ref") or 83.88)
+        self.key_ref_source = "config_default"
+        return self.key_ref, self.key_ref_source
+
+    # ------------------------------------------------------------------
+    # PriceDB.io (免 Key 公开接口，聚合 Backpack.tf 等社区行情)
+    # ------------------------------------------------------------------
+    def _pricedb_find_sku(self, item: ParsedItemQuery) -> Optional[str]:
+        if item.english_base_name in BUILTIN_BASE_DEFINDEX:
+            return item.build_sku(BUILTIN_BASE_DEFINDEX[item.english_base_name])
+
+        target = item.full_market_name().lower()
+        base_lower = item.english_base_name.lower()
+        try:
+            data = http_get_json(
+                f"{PRICEDB_BASE_URL}/search",
+                {"q": item.full_market_name()},
+            )
+            items_list: List[Dict[str, Any]] = []
+            if isinstance(data, list):
+                items_list = data
+            elif isinstance(data, dict):
+                for key in ("items", "results", "data"):
+                    if isinstance(data.get(key), list):
+                        items_list = data[key]
+                        break
+
+            if not items_list and target != base_lower:
+                data2 = http_get_json(
+                    f"{PRICEDB_BASE_URL}/search",
+                    {"q": item.english_base_name},
+                )
+                if isinstance(data2, list):
+                    items_list = data2
+                elif isinstance(data2, dict):
+                    for key in ("items", "results", "data"):
+                        if isinstance(data2.get(key), list):
+                            items_list = data2[key]
+                            break
+
+            exact_match = None
+            partial_match = None
+            for entry in items_list:
+                if not isinstance(entry, dict):
+                    continue
+                e_name = str(entry.get("name") or entry.get("market_hash_name") or "").strip().lower()
+                e_sku = str(entry.get("sku") or "").strip()
+                if not e_sku:
+                    continue
+                if e_name == target:
+                    exact_match = e_sku
+                    break
+                if (
+                    e_name == base_lower
+                    and item.quality == "Unique"
+                    and not item.australium
+                    and item.killstreak_tier == 0
+                ):
+                    exact_match = e_sku
+                    break
+                if partial_match is None and base_lower in e_name:
+                    partial_match = e_sku
+
+            if exact_match:
+                return exact_match
+            if partial_match and ";" in partial_match:
+                defindex_str = partial_match.split(";", 1)[0]
+                if defindex_str.isdigit():
+                    return item.build_sku(int(defindex_str))
+        except Exception:
+            return None
+        return None
+
+    def query_pricedb(self, item: ParsedItemQuery) -> SourceQuote:
+        url = build_bptf_stats_url(item)
+        if not self.cfg.get("use_pricedb", True):
+            return SourceQuote(source="PriceDB.io", status="not_configured", note="已在配置中关闭", url=url)
+        try:
+            sku = self._pricedb_find_sku(item)
+            if not sku:
+                return SourceQuote(source="PriceDB.io", status="no_data", note="未匹配到对应 SKU", url=url)
+
+            data = http_get_json(f"{PRICEDB_BASE_URL}/item/{urllib.parse.quote(sku, safe=';-')}")
+            if not isinstance(data, dict):
+                return SourceQuote(source="PriceDB.io", status="no_data", note=f"SKU {sku} 无价格记录", url=url)
+
+            buy = _parse_currency_obj(data.get("buy"), self.key_ref)
+            sell = _parse_currency_obj(data.get("sell"), self.key_ref)
+            if not buy and not sell:
+                return SourceQuote(source="PriceDB.io", status="no_data", note=f"SKU {sku} 暂无买卖报价", url=url)
+
+            src_tag = data.get("source") or "community/bptf"
+            return SourceQuote(
+                source="PriceDB.io",
+                buy=buy,
+                sell=sell,
+                note=f"SKU={sku} | 来源={src_tag}",
+                url=url,
+                status="ok",
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return SourceQuote(source="PriceDB.io", status="no_data", note="接口返回 404（暂无收录）", url=url)
+            return SourceQuote(source="PriceDB.io", status="error", note=f"HTTP {exc.code}", url=url)
+        except Exception as exc:
+            return SourceQuote(source="PriceDB.io", status="error", note=str(exc), url=url)
+
+    # ------------------------------------------------------------------
+    # Backpack.tf 官方 API（需个人 API Key）
+    # ------------------------------------------------------------------
+    def sync_bptf_prices_cache(self) -> Tuple[bool, str]:
+        bp_key = (self.cfg.get("bptf_api_key") or "").strip()
+        if not bp_key:
+            return False, "请先在配置中填入 bptf_api_key（Backpack.tf 后台免费申请）。"
+        try:
+            print("正在从 Backpack.tf 下载 IGetPrices/v4 全量建议价缓存，请稍候...")
+            data = http_get_json(
+                f"{BPTF_BASE_URL}/IGetPrices/v4",
+                {"key": bp_key, "raw": 1},
+                timeout=45,
+            )
+            resp = data.get("response") or {}
+            if resp.get("success") != 1:
+                return False, f"API 返回异常: {resp.get('message') or 'unknown error'}"
+            payload = {
+                "fetched_at": int(time.time()),
+                "items": resp.get("items") or {},
+            }
+            save_json_file(BP_PRICES_CACHE_FILE, payload)
+            self._bp_prices_mem = payload
+            return True, f"已同步 {len(payload['items'])} 个道具价格条目到 {BP_PRICES_CACHE_FILE.name}。"
+        except Exception as exc:
+            return False, f"下载失败: {exc}"
+
+    def _lookup_bptf_cache(self, item: ParsedItemQuery) -> Optional[SourceQuote]:
+        ttl_sec = float(self.cfg.get("bp_cache_ttl_hours") or 6) * 3600
+        if self._bp_prices_mem is None and BP_PRICES_CACHE_FILE.exists():
+            loaded = load_json_file(BP_PRICES_CACHE_FILE, {})
+            if isinstance(loaded, dict) and loaded.get("items"):
+                self._bp_prices_mem = loaded
+        if not self._bp_prices_mem:
+            return None
+        fetched_at = float(self._bp_prices_mem.get("fetched_at") or 0)
+        if time.time() - fetched_at > ttl_sec:
+            return None
+
+        items_map = self._bp_prices_mem.get("items") or {}
+        entry = items_map.get(item.bptf_lookup_name()) or items_map.get(item.english_base_name)
+        if not isinstance(entry, dict):
+            return None
+        q_id_str = str(QUALITY_IDS.get(item.quality, 6))
+        t_str = "Tradable" if item.tradable else "Non-Tradable"
+        c_str = "Craftable" if item.craftable else "Non-Craftable"
+        p_idx = str(item.effect_id if (item.quality == "Unusual" and item.effect_id is not None) else 0)
+
+        try:
+            node = entry["prices"][q_id_str][t_str][c_str]
+            p_obj = node[p_idx] if isinstance(node, dict) else (node[0] if isinstance(node, list) and node else None)
+            if not isinstance(p_obj, dict):
+                return None
+            cv = _parse_currency_obj(p_obj, self.key_ref)
+            if not cv:
+                return None
+            return SourceQuote(
+                source="Backpack.tf",
+                buy=cv,
+                sell=cv,
+                note="IGetPrices/v4 本地缓存建议价",
+                url=build_bptf_stats_url(item),
+                status="ok",
+            )
+        except Exception:
+            return None
+
+    def query_bptf(self, item: ParsedItemQuery) -> SourceQuote:
+        url = build_bptf_stats_url(item)
+        bp_key = (self.cfg.get("bptf_api_key") or "").strip()
+        if not bp_key:
+            return SourceQuote(
+                source="Backpack.tf",
+                status="not_configured",
+                note="未填 bptf_api_key（可用 PriceDB.io 免Key参考或点链接直看）",
+                url=url,
+            )
+
+        cached = self._lookup_bptf_cache(item)
+        if cached:
+            return cached
+
+        try:
+            p_idx = item.effect_id if (item.quality == "Unusual" and item.effect_id is not None) else 0
+            data = http_get_json(
+                f"{BPTF_BASE_URL}/IGetPriceHistory/v1",
+                {
+                    "appid": 440,
+                    "item": item.bptf_lookup_name(),
+                    "quality": item.quality,
+                    "tradable": "Tradable" if item.tradable else "Non-Tradable",
+                    "craftable": "Craftable" if item.craftable else "Non-Craftable",
+                    "priceindex": p_idx,
+                    "key": bp_key,
+                },
+            )
+            resp = data.get("response") or {}
+            if resp.get("success") != 1:
+                return SourceQuote(
+                    source="Backpack.tf",
+                    status="no_data",
+                    note=str(resp.get("message") or "未查到建议价"),
+                    url=url,
+                )
+            history = resp.get("history") or []
+            if not history:
+                return SourceQuote(source="Backpack.tf", status="no_data", note="历史建议价列表为空", url=url)
+            latest = history[-1]
+            low = _parse_currency_obj({"value": latest.get("value"), "currency": latest.get("currency")}, self.key_ref)
+            high_raw = latest.get("value_high")
+            high = (
+                _parse_currency_obj({"value": high_raw, "currency": latest.get("currency")}, self.key_ref)
+                if high_raw is not None
+                else low
+            )
+            return SourceQuote(
+                source="Backpack.tf",
+                buy=low,
+                sell=high,
+                note="IGetPriceHistory/v1 最新建议价区间",
+                url=url,
+                status="ok",
+            )
+        except urllib.error.HTTPError as exc:
+            return SourceQuote(source="Backpack.tf", status="error", note=f"HTTP {exc.code}", url=url)
+        except Exception as exc:
+            return SourceQuote(source="Backpack.tf", status="error", note=str(exc), url=url)
+
+    # ------------------------------------------------------------------
+    # STN.Trading API（需按 public-api 文档填写 Key 与端点）
+    # ------------------------------------------------------------------
+    def query_stn(self, item: ParsedItemQuery) -> SourceQuote:
+        url = build_stn_search_url(item)
+        api_key = (self.cfg.get("stn_api_key") or "").strip()
+        endpoint = (self.cfg.get("stn_item_endpoint") or "").strip()
+        base = (self.cfg.get("stn_api_base") or "https://api.stntrading.eu").rstrip("/")
+        param_name = (self.cfg.get("stn_item_param") or "full_name").strip()
+
+        if not api_key or not endpoint:
+            missing = []
+            if not api_key:
+                missing.append("stn_api_key")
+            if not endpoint:
+                missing.append("stn_item_endpoint")
+            return SourceQuote(
+                source="STN.Trading",
+                status="not_configured",
+                note=f"未配置 {', '.join(missing)}（请按 public-api 文档核对后填入配置）",
+                url=url,
+            )
+
+        ep_path = endpoint if endpoint.startswith("/") else f"/{endpoint}"
+        try:
+            data = http_get_json(
+                f"{base}{ep_path}",
+                {param_name: item.full_market_name(), "apikey": api_key},
+            )
+            payload = data.get("item") if isinstance(data, dict) and isinstance(data.get("item"), dict) else data
+            pricing = payload["pricing"] if isinstance(payload, dict) and isinstance(payload.get("pricing"), dict) else (payload if isinstance(payload, dict) else {})
+
+            buy = _parse_currency_obj(
+                pricing.get("buy_price") or pricing.get("buy") or pricing.get("buyPrice"),
+                self.key_ref,
+            )
+            sell = _parse_currency_obj(
+                pricing.get("sell_price") or pricing.get("sell") or pricing.get("sellPrice"),
+                self.key_ref,
+            )
+            if not buy and not sell:
+                msg = str(data.get("message") or data.get("error") or "") if isinstance(data, dict) else ""
+                return SourceQuote(
+                    source="STN.Trading",
+                    status="no_data",
+                    note=msg or "返回中未找到 buy/sell 价格字段，请核对端点与返回格式",
+                    url=url,
+                )
+            return SourceQuote(
+                source="STN.Trading",
+                buy=buy,
+                sell=sell,
+                note=f"STN API ({ep_path})",
+                url=url,
+                status="ok",
+            )
+        except urllib.error.HTTPError as exc:
+            return SourceQuote(source="STN.Trading", status="error", note=f"HTTP {exc.code}", url=url)
+        except Exception as exc:
+            return SourceQuote(source="STN.Trading", status="error", note=str(exc), url=url)
+
+
+# ==============================================================================
+# 查询执行与格式化输出
+# ==============================================================================
+def lookup_single_item(
+    raw_query: str,
+    resolver: WikiResolver,
+    client: TF2PriceClient,
+    interactive_pick: bool = False,
+) -> Dict[str, Any]:
+    item = parse_query_modifiers(raw_query)
+    en_base, cands, src = resolver.resolve(item.clean_zh_or_en, interactive_pick=interactive_pick)
+    item.english_base_name = en_base or item.clean_zh_or_en
+    item.wiki_candidates = cands
+    item.resolve_source = src
+
+    quotes = [
+        client.query_pricedb(item),
+        client.query_bptf(item),
+        client.query_stn(item),
+    ]
+
+    valid_sells = [(q.source, q.sell.to_ref(client.key_ref)) for q in quotes if q.status == "ok" and q.sell]
+    valid_buys = [(q.source, q.buy.to_ref(client.key_ref)) for q in quotes if q.status == "ok" and q.buy]
+    spread_note = ""
+    if len(valid_sells) >= 2:
+        low_s = min(valid_sells, key=lambda x: x[1])
+        high_s = max(valid_sells, key=lambda x: x[1])
+        diff_ref = high_s[1] - low_s[1]
+        if diff_ref > 0.01:
+            spread_note = (
+                f"卖价最低: {low_s[0]} | 卖价最高: {high_s[0]} | "
+                f"差价: {diff_ref:.2f} ref (≈{diff_ref / client.key_ref:.2f}k)"
+            )
+    elif len(valid_buys) >= 1 and len(valid_sells) >= 1:
+        top_b = max(valid_buys, key=lambda x: x[1])
+        low_s = min(valid_sells, key=lambda x: x[1])
+        diff_ref = low_s[1] - top_b[1]
+        spread_note = (
+            f"最优买卖价差（{low_s[0]} 卖 - {top_b[0]} 买）: "
+            f"{diff_ref:.2f} ref (≈{diff_ref / client.key_ref:.2f}k)"
+        )
+
+    return {
+        "item": asdict(item),
+        "full_name": item.full_market_name(),
+        "bptf_name": item.bptf_lookup_name(),
+        "key_ref": round(client.key_ref, 2),
+        "key_ref_source": client.key_ref_source,
+        "wiki_url": build_wiki_url(item),
+        "bptf_url": build_bptf_stats_url(item),
+        "stn_url": build_stn_search_url(item),
+        "quotes": [
+            {
+                "source": q.source,
+                "status": q.status,
+                "buy_str": q.buy.format(client.key_ref) if q.buy else "—",
+                "sell_str": q.sell.format(client.key_ref) if q.sell else "—",
+                "buy_ref": round(q.buy.to_ref(client.key_ref), 2) if q.buy else None,
+                "sell_ref": round(q.sell.to_ref(client.key_ref), 2) if q.sell else None,
+                "note": q.note,
+                "url": q.url,
+            }
+            for q in quotes
+        ],
+        "spread_note": spread_note,
+    }
+
+
+def print_result_card(res: Dict[str, Any]) -> None:
+    item = res["item"]
+    print("\n" + "=" * 72)
+    print(f"输入词：{item['raw_input']}")
+    print(f"英文名：{res['full_name']}   [解析来源: {item['resolve_source']}]")
+    if item.get("effect_name"):
+        print(f"特  效：{item['effect_name']} (u{item['effect_id']})")
+    print(f"汇  率：1 key ≈ {res['key_ref']:.2f} ref  ({res['key_ref_source']})")
+    print("-" * 72)
+    print(f"{'平台':<14} {'买入价 (Buy)':<26} {'卖出价 (Sell)':<26}")
+    print("-" * 72)
+    for q in res["quotes"]:
+        if q["status"] == "ok":
+            print(f"{q['source']:<14} {q['buy_str']:<26} {q['sell_str']:<26}")
+            if q["note"]:
+                print(f"  └─ {q['note']}")
+        else:
+            print(f"{q['source']:<14} {'—':<26} {'—':<26}")
+            print(f"  └─ [{q['status']}] {q['note']}")
+    if res["spread_note"]:
+        print("-" * 72)
+        print(f"价差参考：{res['spread_note']}")
+    print("-" * 72)
+    print(f"TF2 Wiki：{res['wiki_url']}")
+    print(f"BP 详情 ：{res['bptf_url']}")
+    print(f"STN 参考：{res['stn_url']}")
+    print("=" * 72)
+
+
+def export_csv(results: List[Dict[str, Any]], csv_path: Path) -> None:
+    fieldnames = [
+        "raw_input",
+        "full_name",
+        "resolve_source",
+        "key_ref",
+        "pricedb_buy",
+        "pricedb_sell",
+        "bptf_buy",
+        "bptf_sell",
+        "stn_buy",
+        "stn_sell",
+        "spread_note",
+        "bptf_url",
+        "stn_url",
+        "wiki_url",
+    ]
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in results:
+            qmap = {q["source"]: q for q in r["quotes"]}
+            writer.writerow({
+                "raw_input": r["item"]["raw_input"],
+                "full_name": r["full_name"],
+                "resolve_source": r["item"]["resolve_source"],
+                "key_ref": r["key_ref"],
+                "pricedb_buy": qmap.get("PriceDB.io", {}).get("buy_str", "—"),
+                "pricedb_sell": qmap.get("PriceDB.io", {}).get("sell_str", "—"),
+                "bptf_buy": qmap.get("Backpack.tf", {}).get("buy_str", "—"),
+                "bptf_sell": qmap.get("Backpack.tf", {}).get("sell_str", "—"),
+                "stn_buy": qmap.get("STN.Trading", {}).get("buy_str", "—"),
+                "stn_sell": qmap.get("STN.Trading", {}).get("sell_str", "—"),
+                "spread_note": r["spread_note"],
+                "bptf_url": r["bptf_url"],
+                "stn_url": r["stn_url"],
+                "wiki_url": r["wiki_url"],
+            })
+    print(f"\n[完成] 已导出 CSV 到：{csv_path.resolve()}（可用 Excel 直接打开）")
+
+
+# ==============================================================================
+# 交互式配置与菜单
+# ==============================================================================
+def interactive_configure(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    print("\n--- 配置本地 API 与汇率（直接回车保留当前值，输入 - 清空）---")
+    print(f"配置文件路径：{CONFIG_FILE}")
+    prompts = [
+        ("default_key_ref", "默认钥匙汇率 (ref/key)", False),
+        ("bptf_api_key", "Backpack.tf API Key", True),
+        ("stn_api_key", "STN.Trading API Key", True),
+        ("stn_item_endpoint", "STN 查价端点路径（按 https://github.com/STNTrading/public-api 文档填写）", False),
+        ("stn_item_param", "STN 物品名参数名（默认 full_name）", False),
+    ]
+    for key, label, is_secret in prompts:
+        cur = str(cfg.get(key) or "")
+        disp = mask_secret(cur) if is_secret else (cur or "(空)")
+        try:
+            new_val = input(f"  {label} [当前: {disp}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n已取消配置。")
+            return cfg
+        if new_val == "-":
+            cfg[key] = ""
+        elif new_val:
+            if key == "default_key_ref":
+                try:
+                    cfg[key] = float(new_val)
+                except ValueError:
+                    print("    [跳过] 请输入有效数字。")
+            else:
+                cfg[key] = new_val
+    save_config(cfg)
+    print(f"[已保存] 配置已写入 {CONFIG_FILE.name}，请勿上传至公开仓库。")
+    return cfg
+
+
+def interactive_menu(cfg: Dict[str, Any], resolver: WikiResolver, client: TF2PriceClient) -> None:
+    print("\n" + "★" * 34)
+    print("  TF2 中文 Wiki 道具查价比价工具")
+    print("★" * 34)
+    client.refresh_key_price()
+    print(f"当前钥匙汇率：1 key ≈ {client.key_ref:.2f} ref（来源: {client.key_ref_source}）")
+    print(
+        f"接口状态：PriceDB={'开启' if cfg.get('use_pricedb', True) else '关闭'} | "
+        f"BP Key={mask_secret(cfg.get('bptf_api_key', ''))} | "
+        f"STN Key={mask_secret(cfg.get('stn_api_key', ''))}"
+    )
+
+    while True:
+        print("\n请选择操作：")
+        print("  [1] 查询单个道具（输入 TF2 中文 Wiki 名或英文名，可带品质/连杀/澳元素前缀）")
+        print("  [2] 批量查价 / 比价（逐行粘贴多个道具，空行开始查询，可导出 CSV）")
+        print("  [3] 配置 API Key / 汇率 / STN 端点路径")
+        print("  [4] 同步 Backpack.tf 全量建议价缓存（需填 bptf_api_key）")
+        print("  [0] 退出")
+        try:
+            choice = input("请输入序号: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n再见！")
+            break
+
+        if choice == "0":
+            print("再见！")
+            break
+        elif choice == "1":
+            try:
+                raw = input(
+                    "\n输入道具名（例：服役之旅门票 / 奇异 澳元素火箭发射器 / 稀有 泡泡 精灵的敬意）：\n> "
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                continue
+            if not raw:
+                continue
+            res = lookup_single_item(raw, resolver, client, interactive_pick=True)
+            print_result_card(res)
+        elif choice == "2":
+            print("\n请逐行粘贴要查询的道具名，直接回车（空行）开始批量查询：")
+            lines: List[str] = []
+            while True:
+                try:
+                    line = input().strip()
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if not line:
+                    break
+                lines.append(line)
+            if not lines:
+                continue
+            results: List[Dict[str, Any]] = []
+            for idx, line in enumerate(lines, 1):
+                print(f"[{idx}/{len(lines)}] 正在查询：{line} ...")
+                res = lookup_single_item(line, resolver, client, interactive_pick=False)
+                print_result_card(res)
+                results.append(res)
+                if idx < len(lines):
+                    time.sleep(0.35)
+            try:
+                exp = input("\n是否导出为 CSV 文件？输入文件路径（直接回车跳过）: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                exp = ""
+            if exp:
+                export_csv(results, Path(exp))
+        elif choice == "3":
+            cfg = interactive_configure(cfg)
+            client.cfg = cfg
+            client.refresh_key_price()
+        elif choice == "4":
+            ok, msg = client.sync_bptf_prices_cache()
+            print(("[成功] " if ok else "[提示] ") + msg)
+        else:
+            print("无效选项，请输入 0-4。")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="TF2 中文 Wiki 道具查价工具（PriceDB + Backpack.tf + STN.Trading）")
+    parser.add_argument("item", nargs="?", help="要查询的道具名（支持中文/英文及品质前缀）")
+    parser.add_argument("--file", dest="batch_file", help="批量查询文件（每行一个道具名）")
+    parser.add_argument("--csv", dest="csv_out", help="批量结果导出 CSV 路径")
+    parser.add_argument("--json", dest="json_out", action="store_true", help="以 JSON 格式输出结果")
+    parser.add_argument("--sync-bp", action="store_true", help="下载并缓存 Backpack.tf IGetPrices/v4 全量建议价")
+    parser.add_argument("--config", action="store_true", help="进入交互式配置")
+    parser.add_argument("--clear-cache", action="store_true", help="清空本地 Wiki 中文->英文映射缓存")
+    args = parser.parse_args(argv)
+
+    cfg = load_config()
+    if not CONFIG_FILE.exists():
+        save_config(cfg)
+
+    if args.clear_cache and WIKI_CACHE_FILE.exists():
+        WIKI_CACHE_FILE.unlink()
+        print(f"已清空 {WIKI_CACHE_FILE.name}。")
+
+    if args.config:
+        interactive_configure(cfg)
+        return 0
+
+    resolver = WikiResolver()
+    client = TF2PriceClient(cfg)
+
+    if args.sync_bp:
+        ok, msg = client.sync_bptf_prices_cache()
+        print(msg)
+        return 0 if ok else 1
+
+    if args.batch_file:
+        p = Path(args.batch_file)
+        if not p.exists():
+            print(f"[错误] 找不到文件：{p}", file=sys.stderr)
+            return 1
+        lines = [
+            ln.strip()
+            for ln in p.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        if not lines:
+            print("[提示] 文件中没有有效道具名。")
+            return 0
+        client.refresh_key_price()
+        results: List[Dict[str, Any]] = []
+        for idx, line in enumerate(lines, 1):
+            if not args.json_out:
+                print(f"[{idx}/{len(lines)}] 查询：{line} ...")
+            res = lookup_single_item(line, resolver, client, interactive_pick=False)
+            results.append(res)
+            if not args.json_out:
+                print_result_card(res)
+            if idx < len(lines):
+                time.sleep(0.35)
+        if args.csv_out:
+            export_csv(results, Path(args.csv_out))
+        if args.json_out:
+            print(json.dumps(results, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.item:
+        client.refresh_key_price()
+        res = lookup_single_item(args.item, resolver, client, interactive_pick=not args.json_out)
+        if args.json_out:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print_result_card(res)
+        return 0
+
+    interactive_menu(cfg, resolver, client)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
